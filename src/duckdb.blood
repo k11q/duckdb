@@ -98,6 +98,15 @@ pub fn Db.close(move db: Db) needs { Sys } {
     Sys.close(raw)
 }
 
+/// Stops any statement that runs for longer than `ms`, soon after. Zero removes the limit.
+pub fn Db.set_time_limit(db: Db, ms: u64) needs { Sys } { Sys.limit(db.raw, ms) }
+
+/// Lets `stopper` stop the statements of this database. It replaces any earlier stopper.
+pub fn Db.set_stopper(db: Db, stopper: Stopper) needs { Sys } { Sys.use_stopper(db.raw, stopper.raw) }
+
+/// Rows changed by the last statement.
+pub fn Db.changes(db: Db) -> i64 needs { Sys } { Sys.changes(db.raw) }
+
 priv fn Db.set(db: Db, name: str, value: str) needs { Sys } fails { Error } { if Sys.set(db.raw, name, value) == 0 { fail db.error() } }
 
 priv fn invalid(message: str) -> Error { Error { kind: .Other, code: INVALID, message: message.clone() } }
@@ -105,8 +114,7 @@ priv fn invalid(message: str) -> Error { Error { kind: .Other, code: INVALID, me
 /// Prepares the only statement in `sql`. Mistakes in it, other than of syntax, are found by the first
 /// `Stmt.step`.
 pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Sys } fails { Error } {
-    if sql.contains("\u{0}") { fail invalid("the SQL contains a zero byte") }
-    let .Some(all) = Sys.parse(db.raw, with_zero(sql)) else { fail db.error() }
+    let all = db.parse(sql)?
     defer Sys.parsed(all)
     let .Some(raw) = db.next(all)? else { fail invalid("there is no SQL statement to run") }
     let stmt = Stmt { db, raw }
@@ -116,6 +124,24 @@ pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Sys } fails { Error } {
         fail invalid("there is more than one SQL statement")
     }
     stmt
+}
+
+/// Each statement in `sql`, as DuckDB splits it, with the comments before it.
+pub fn Db.split(db: Db, sql: str) -> Vec<str> needs { Sys } fails { Error } {
+    let all = db.parse(sql)?
+    defer Sys.parsed(all)
+    let out: Vec<str> = []
+    while db.next(all)? is .Some(stmt) {
+        out.push(read_text({ (mut text: [u8]) -> u64 => Sys.text(stmt, mut text).to_u64() }).trim())
+        Sys.finalize(stmt)
+    }
+    out
+}
+
+priv fn Db.parse(db: Db, sql: str) -> std.ffi.MutPtr<u8> needs { Sys } fails { Error } {
+    if sql.contains("\u{0}") { fail invalid("the SQL contains a zero byte") }
+    let .Some(all) = Sys.parse(db.raw, with_zero(sql)) else { fail db.error() }
+    all
 }
 
 priv fn Db.next(db: Db, all: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> needs { Sys } fails { Error } {
@@ -131,6 +157,24 @@ pub fn Db.run(db: Db, sql: str) needs { Sys } fails { Error } {
     while stmt.step()? {}
 }
 
+/// `more` says that there were more rows than asked for.
+@derive(Eq, Show) pub struct Found { pub columns: Vec<Column>, pub rows: Vec<Vec<Value>>, pub more: bool }
+
+/// Runs one statement and keeps at most `most` rows. `values` are for its parameters `$$1` and so on,
+/// or `?`, and `None` is NULL.
+pub fn Db.read(db: Db, sql: str, values: [Option<str>], most: u64) -> Found needs { Sys } fails { Error } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    for i in 0..values.len() { stmt.bind((i + 1).to_i32(), values[i])? }
+    let rows: Vec<Vec<Value>> = []
+    let more = false
+    while !more && stmt.step()? {
+        if rows.len() == most { more = true } else { rows.push([stmt.value(col) for col in 0..Sys.column_count(stmt.raw)]) }
+    }
+    stmt.finish()?
+    Found { columns: stmt.columns(), rows, more }
+}
+
 /// What DuckDB writes with its setting `errors_as_json`.
 @derive(std.Json) priv struct Details { priv exception_message: str, priv position: Option<str> = .None }
 
@@ -144,13 +188,42 @@ priv fn Db.error(db: Db) -> Error needs { Sys } {
     Error { kind, code, message: details.exception_message.clone(), position }
 }
 
+/// Stops statements from another thread. Copies stop the same statements. Make one and keep it: its
+/// few bytes are never freed.
+@derive(Copy) pub struct Stopper { priv raw: u64 }
+
+pub fn Stopper.new() -> Stopper needs { Sys } fails { Error } {
+    let raw = Sys.stopper_new()
+    if raw == 0 { fail Error { kind: .Other, code: 3002, message: "out of memory" } }
+    Stopper { raw }
+}
+
+/// Makes running statements fail soon, and new ones too until `reset`.
+pub fn Stopper.stop(s: Stopper) needs { Sys } { Sys.stopper_set(s.raw, 1) }
+
+pub fn Stopper.reset(s: Stopper) needs { Sys } { Sys.stopper_set(s.raw, 0) }
+
+/// Whether it was told to stop, for work that DuckDB itself does not see.
+pub fn Stopper.is_stopped(s: Stopper) -> bool needs { Sys } { Sys.stopper_get(s.raw) != 0 }
+
 /// A statement. It borrows its database, which cannot be closed first. Only one of a database can be
 /// running at a time.
 pub linear struct Stmt { priv db: view Db, priv raw: std.ffi.MutPtr<u8> }
 
+/// Leaves a statement without reading all of its rows. One that changes data still runs to its end,
+/// because DuckDB undoes what is finalized before that.
+pub fn Stmt.finish(s: Stmt) needs { Sys } fails { Error } { if Sys.finish(s.raw) == 0 { fail s.db.error() } }
+
 pub fn Stmt.finalize(move s: Stmt) needs { Sys } {
     let Stmt { raw, .. } = move s
     Sys.finalize(raw)
+}
+
+/// Sets parameter `ix`, counting from 1. `None` is NULL. DuckDB turns the text into the type that the
+/// statement needs there, as it does with text in quotes.
+pub fn Stmt.bind(s: Stmt, ix: i32, value: Option<str>) needs { Sys } fails { Error } {
+    let worked = if value is .Some(text) { Sys.bind(s.raw, ix, 0, text) } else { Sys.bind(s.raw, ix, 1, "") }
+    if worked == 0 { fail s.db.error() }
 }
 
 /// Moves to the next row. `false` means there are no more.

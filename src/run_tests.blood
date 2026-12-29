@@ -1,0 +1,184 @@
+/// Values for statements, limits, counts and several statements.
+namespace duckdb.run_tests
+
+priv fn first(found: duckdb.Found) -> Vec<str> { [if row[0] is .Text(t) { t.clone() } else { "" } for row in found.rows] }
+
+test "values become whatever type the statement wants" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        db.run("create table t(id int, name varchar, d date, h hugeint, l int[], b blob)")?
+        let row: Vec<Option<str>> = [.Some("7"), .Some("it's; -- \u{0} 日本"), .Some("2024-02-29"), .Some("170141183460469231731687303715884105727"), .Some("[1, NULL]"), .Some("\\x00a")]
+        let _ = db.read("insert into t values ($$1, $$2, $$3, $$4, $$5, $$6)", row, 0)?
+        let found = db.read("select id, name, d, h, l, b from t where id = ? and name = ? and d = ?", [.Some("7"), row[1].clone(), row[2].clone()], 10)?
+        assert found.rows == [[.Text("7"), .Text("it's; -- \u{0} 日本"), .Text("2024-02-29"), .Text("170141183460469231731687303715884105727"), .Text("[1, NULL]"), .Blob([0u8, 97u8])]]
+        let empty = db.read("insert into t(id, name) values ($$1, $$2) returning name is null, id is null", [.None, .Some("")], 10)?
+        assert empty.rows == [[.Text("false"), .Text("true")]]
+        assert first(db.read("select $$1::int + 1", [.Some("41")], 1)?) == ["42"]
+        assert (try db.read("select $$1::int", [.Some("x")], 1)) is .Err(_)
+    }
+}
+
+test "a value too many or too few is an error" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        let stmt = db.prepare("select ?, ?")?
+        defer stmt.finalize()
+        for ix in [-1i32, 0, 3] { assert (try stmt.bind(ix, .Some("a"))) == .Err(duckdb.Error { kind: .Other, code: 2001, message: "there is no parameter ${ix}" }) }
+        stmt.bind(1, .Some("a"))?
+        stmt.bind(1, .Some("b"))?
+        assert (try stmt.step()) is .Err(_)
+        assert (try db.read("select ?", [], 1)) is .Err(_)
+        // A value must not change what is already running.
+        let running = db.prepare("select ? from range(3)")?
+        defer running.finalize()
+        running.bind(1, .Some("a"))?
+        assert running.step()?
+        assert (try running.bind(1, .Some("b"))) is .Err(_)
+    }
+}
+
+test "at most as many rows as asked for" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        let found = db.read("select r from range(3) x(r)", [], 2)?
+        assert first(found) == ["0", "1"]
+        assert found.more
+        assert [c.name.clone() for c in found.columns] == ["r"]
+        assert !db.read("select r from range(3) x(r)", [], 3)?.more
+        assert db.read("select r from range(3) x(r)", [], 0)?.more
+        assert !db.read("select 1 where false", [], 0)?.more
+        // This one would never fit into memory, or end.
+        assert first(db.read("select repeat('long', 1000) || range from range(1000000000000)", [], 2)?).len() == 2
+        assert first(db.read("select 'still works'", [], 1)?) == ["still works"]
+    }
+}
+
+test "a statement that changes data does so completely, whatever the limit" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        db.run("create table t(a int)")?
+        for sql in [
+            "insert into t select range from range(10000) returning a",
+            "with new as (INSERT into t select range from range(10000) returning a) select * from new",
+            "with new as (\ninsert\tinto t select range from range(10000) returning a) from new",
+        ] {
+            let found = db.read(sql, [], 1)?
+            assert found.rows.len() == 1
+            assert found.more
+            assert first(db.read("select count(*) from t", [], 1)?) == ["10000"]
+            db.run("update t set a = a + 1 returning a")?
+            assert first(db.read("with gone as (delete from t returning a) select * from gone order by a", [], 1)?) == ["1"]
+            assert first(db.read("select count(*) from t", [], 1)?) == ["0"]
+        }
+        // What fails after the limit fails.
+        assert (try db.read("insert into t select if(range = 9000, error('late'), range) from range(10000) returning a", [], 1)) is .Err(_)
+        assert first(db.read("select count(*) from t", [], 1)?) == ["0"]
+    }
+}
+
+test "leaving early does not end a transaction" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        db.run("create table t as select range as a from range(100000)")?
+        db.run("begin")?
+        db.run("insert into t values (-1)")?
+        assert db.read("select a from t", [], 1)?.more
+        assert db.read("with new as (insert into t select -2 from range(5000) returning a) select a from new", [], 1)?.more
+        db.run("commit")?
+        assert first(db.read("select count(*) from t where a < 0", [], 1)?) == ["5001"]
+    }
+}
+
+test "changes counts the rows of the last statement" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        for (sql, count) in [
+            ("create table t(a int)", 0i64), ("insert into t select range from range(5000)", 5000), ("update t set a = 0 where a < 10", 10), ("select * from t", 0),
+            ("update t set a = 0 where a < 0", 0), ("insert into t values (1), (2) returning a", 2), ("delete from t where a = 0 returning a", 10),
+            ("prepare p as delete from t", 0), ("execute p", 4992), ("create table u as select range from range(3)", 3),
+            ("merge into u using (select 1::bigint as r) x on u.range = x.r when matched then delete", 1),
+        ] {
+            db.run(sql)?
+            assert db.changes() == count
+        }
+        db.run("insert into t values (1)")?
+        assert (try db.run("insert into t values ('x')")) is .Err(_)
+        assert db.changes() == 0
+        let _ = db.read("insert into t select 1 from range(5000) returning a", [], 1)?
+        assert db.changes() == 5000
+    }
+}
+
+test "only one statement can be running" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        two_at_once(db)?
+        db.run("select 1")?
+    }
+}
+
+priv fn two_at_once(db: duckdb.Db) needs { duckdb.Sys, std.r#test.Asserts } fails { duckdb.Error } {
+    let one = db.prepare("select * from range(100000)")?
+    defer one.finalize()
+    assert one.step()?
+    assert duckdb.tests.error_of(db, "select 1") == duckdb.Error { kind: .Other, code: 2001, message: "another statement of this database is still running" }
+    while one.step()? {}
+    // At its end, a statement makes room for others.
+    db.run("select 1")?
+}
+
+test "a finished or failed statement stays that way" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        let stmt = db.prepare("select if(range = 5000, error('five'), range) from range(10000)")?
+        defer stmt.finalize()
+        let result = try { while stmt.step()? {} }
+        assert result is .Err(_)
+        db.run("select 1")?
+        assert (try stmt.step()) == .Err(duckdb.Error { kind: .Other, code: 2001, message: "the statement has failed" })
+        assert stmt.is_null(0)
+    }
+}
+
+test "text is split into statements as DuckDB sees them" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        assert db.split("select ';'; -- a; b\n select $$$$;$$$$ ;; /* ; */ select 'é' as \"a;b\"  ")? == ["select ';';", "-- a; b\n select $$$$;$$$$ ;;", "/* ; */ select 'é' as \"a;b\""]
+        assert db.split(" ; -- nothing\n")?.is_empty()
+        assert (try db.split("select 1; selec 2; select 3")) is .Err(_)
+        assert (try db.split("select 1\u{0}")) is .Err(_)
+        for sql in db.split("create table t(a int); insert into t values (1); drop table t")? { db.run(sql)? }
+    }
+}
+
+test "what does not fit into memory goes to a temporary directory" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory_with([("memory_limit", "60MB"), ("threads", "2")])?
+        defer db.close()
+        let found = db.read("select max(r), count(*) from (select r, hash(r) as h from range(6000000) x(r) order by h offset 1)", [], 1)?
+        assert found.rows[0][1] == .Text("5999999")
+        assert !std.sys.Fs.exists(".tmp")?
+    }
+}
+
+test "many databases can be opened and closed" {
+    provide { std.sys.Host, duckdb.Sys } {
+        for i in 0..20 {
+            let db = duckdb.tests.memory()?
+            defer db.close()
+            let stmt = db.prepare("select ${i} from range(5000)")?
+            defer stmt.finalize()
+            assert stmt.step()?
+            assert stmt.value(0) == .Text("${i}")
+        }
+    }
+}

@@ -1,0 +1,120 @@
+/// Stopping statements from another thread and after a time.
+namespace duckdb.stop_tests
+
+const ENDLESS: str = "select max(a.range * b.range) from range(10000000000) a, range(10000000000) b"
+
+/// Takes this long, by the time limit of another database.
+priv fn pause(ms: u64) needs { duckdb.Sys } {
+    let _ = try {
+        let db = duckdb.Db.open(":memory:", .Create, [])?
+        defer db.close()
+        db.set_time_limit(ms)
+        db.run(ENDLESS)?
+    }
+}
+
+test "a stopped statement fails, and later ones work after a reset" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let stopper = duckdb.Stopper.new()?
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        db.set_stopper(stopper)
+        assert !stopper.is_stopped()
+        stopper.stop()
+        assert stopper.is_stopped()
+        let e = duckdb.tests.error_of(db, "select 1")
+        assert e == duckdb.Error { kind: .Stopped, code: 8003, message: "the statement was stopped" }
+        assert e.stopped()
+        stopper.reset()
+        db.run("select 1")?
+    }
+}
+
+test "a stop between two rows ends the statement" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let stopper = duckdb.Stopper.new()?
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        db.set_stopper(stopper)
+        let stmt = db.prepare("select * from range(10000000)")?
+        defer stmt.finalize()
+        assert stmt.step()?
+        stopper.stop()
+        let result = try { while stmt.step()? {} }
+        assert result is .Err(_)
+        if result is .Err(e) { assert e.stopped() }
+        stopper.reset()
+        db.run("select 1")?
+    }
+}
+
+test "a stopper works from another thread, for each of its databases" {
+    provide { std.sys.Host, duckdb.Sys, std.tasks.PoolTasks } {
+        let stopper = duckdb.Stopper.new()?
+        duckdb.load(duckdb.tests.from_env("DUCKDB_LIBRARY"))?
+        let ends = scope {
+            let one = fork { stopped_forever(stopper, ENDLESS) }
+            let two = fork { stopped_forever(stopper, "with recursive c(n) as (select 1 union all select n + 1 from c) select count(*) from c") }
+            pause(300)
+            stopper.stop()
+            (one.join_ok(), two.join_ok())
+        }
+        assert ends == ("stopped", "stopped")
+        // Both are closed by now, so this must not reach them.
+        stopper.stop()
+        stopper.reset()
+    }
+}
+
+/// Runs an endless query until `stopper` ends it, and sees that the database still works.
+priv fn stopped_forever(stopper: duckdb.Stopper, sql: str) -> str needs { duckdb.Sys } {
+    try {
+        let db = duckdb.Db.open(":memory:", .Create, [])?
+        defer db.close()
+        db.set_stopper(stopper)
+        db.run("create table t(a int)")?
+        let result = try db.run(sql)
+        // The stopper is for both databases, so another one has to tell.
+        db.set_stopper(duckdb.Stopper.new()?)
+        db.run("insert into t values (1)")?
+        if result is .Err(e) && e.stopped() { "stopped" } else { "finished" }
+    } catch { e => e.message.clone() }
+}
+
+test "a statement past its time limit stops, and the next one works" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        db.set_time_limit(50)
+        assert duckdb.tests.error_of(db, ENDLESS).stopped()
+        db.run("select 1")?
+        // The time is that of one statement, not of all.
+        pause(60)
+        db.run("select 1")?
+        assert (try read_slowly(db)) is .Err(_)
+        db.set_time_limit(0)
+        db.run("select max(range) from range(200000000)")?
+    }
+}
+
+priv fn read_slowly(db: duckdb.Db) needs { duckdb.Sys } fails { duckdb.Error } {
+    let stmt = db.prepare("select * from range(100000)")?
+    defer stmt.finalize()
+    let _ = stmt.step()?
+    pause(60)
+    while stmt.step()? {}
+}
+
+test "databases work in several threads at once" {
+    provide { std.sys.Host, duckdb.Sys, std.tasks.PoolTasks } {
+        duckdb.load(duckdb.tests.from_env("DUCKDB_LIBRARY"))?
+        let sums = std.tasks.par_map([1000i64, 2000, 3000, 4000]) { n => try { sum_to(n)? } catch { duckdb.Error { .. } => .Null } }
+        assert sums == [.Text("499500"), .Text("1999000"), .Text("4498500"), .Text("7998000")]
+    }
+}
+
+priv fn sum_to(n: i64) -> duckdb.Value needs { duckdb.Sys } fails { duckdb.Error } {
+    let db = duckdb.Db.open(":memory:", .Create, [])?
+    defer db.close()
+    db.read("select sum(range) from range(${n})", [], 1)?.rows[0][0].clone()
+}
