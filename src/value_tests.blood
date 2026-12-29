@@ -195,7 +195,7 @@ test "a preview is cut to whole characters" {
     provide { std.sys.Host, duckdb.Sys } {
         let db = duckdb.tests.memory()?
         defer db.close()
-        let stmt = db.prepare("select 'aéé', 'short', null, 42, '\\x01\\x02'::blob, 'a日b', 'a𝄞b'")?
+        let stmt = db.prepare("select 'aéé', 'short', null, 42, '\\x01\\x02'::blob, 'a日b', 'a𝄞b', '\\x61\\xC3'::blob")?
         defer stmt.finalize()
         assert stmt.step()?
         assert stmt.preview(0, 4) == "aé"
@@ -208,6 +208,8 @@ test "a preview is cut to whole characters" {
         assert [stmt.preview(6, max) for max in [2u64, 3, 4, 5]] == ["a", "a", "a", "a𝄞"]
         assert stmt.size(4) == 2
         assert stmt.size(6) == 6
+        // These bytes themselves end inside of a character, so nothing was cut.
+        assert stmt.preview(7, 2) == "a\u{FFFD}"
         assert stmt.is_null(2)
         assert !stmt.is_null(0)
     }

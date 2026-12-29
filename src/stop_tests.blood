@@ -30,6 +30,20 @@ test "a stopped statement fails, and later ones work after a reset" {
     }
 }
 
+test "a stopper outlives its databases" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let stopper = duckdb.Stopper.new()?
+        for _ in 0..20 {
+            let db = duckdb.tests.memory()?
+            defer db.close()
+            db.set_stopper(stopper)
+            db.run("select 1")?
+        }
+        stopper.stop()
+        assert stopper.is_stopped()
+    }
+}
+
 test "a stop between two rows ends the statement" {
     provide { std.sys.Host, duckdb.Sys } {
         let stopper = duckdb.Stopper.new()?

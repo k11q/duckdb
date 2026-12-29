@@ -30,6 +30,14 @@ test "a value too many or too few is an error" {
         stmt.bind(1, .Some("b"))?
         assert (try stmt.step()) is .Err(_)
         assert (try db.read("select ?", [], 1)) is .Err(_)
+        assert db.read("select 1", [], 1)?.rows.len() == 1
+        let again = db.prepare("select ?")?
+        defer again.finalize()
+        again.bind(1, .Some("first"))?
+        again.bind(1, .Some("second"))?
+        assert again.step()?
+        assert again.value(0) == .Text("second")
+        assert !again.step()?
         // A value must not change what is already running.
         let running = db.prepare("select ? from range(3)")?
         defer running.finalize()
@@ -52,6 +60,8 @@ test "at most as many rows as asked for" {
         assert !db.read("select 1 where false", [], 0)?.more
         // This one would never fit into memory, or end.
         assert first(db.read("select repeat('long', 1000) || range from range(1000000000000)", [], 2)?).len() == 2
+        // Words like `update` inside of a name do not make it a change, which would read all of it.
+        assert db.read("select range as last_update, 1 as updated from range(1000000000000)", [], 2)?.more
         assert first(db.read("select 'still works'", [], 1)?) == ["still works"]
     }
 }
@@ -74,6 +84,10 @@ test "a statement that changes data does so completely, whatever the limit" {
             assert first(db.read("with gone as (delete from t returning a) select * from gone order by a", [], 1)?) == ["1"]
             assert first(db.read("select count(*) from t", [], 1)?) == ["0"]
         }
+        db.run("prepare p as insert into t select range from range(10000) returning a")?
+        assert db.read("execute p", [], 1)?.more
+        assert first(db.read("select count(*) from t", [], 1)?) == ["10000"]
+        db.run("delete from t")?
         // What fails after the limit fails.
         assert (try db.read("insert into t select if(range = 9000, error('late'), range) from range(10000) returning a", [], 1)) is .Err(_)
         assert first(db.read("select count(*) from t", [], 1)?) == ["0"]
@@ -103,6 +117,7 @@ test "changes counts the rows of the last statement" {
             ("update t set a = 0 where a < 0", 0), ("insert into t values (1), (2) returning a", 2), ("delete from t where a = 0 returning a", 10),
             ("prepare p as delete from t", 0), ("execute p", 4992), ("create table u as select range from range(3)", 3),
             ("merge into u using (select 1::bigint as r) x on u.range = x.r when matched then delete", 1),
+            ("merge into u using (select 2::bigint as r) x on u.range = x.r when matched then delete returning range", 1),
         ] {
             db.run(sql)?
             assert db.changes() == count
@@ -167,6 +182,10 @@ test "what does not fit into memory goes to a temporary directory" {
         let found = db.read("select max(r), count(*) from (select r, hash(r) as h from range(6000000) x(r) order by h offset 1)", [], 1)?
         assert found.rows[0][1] == .Text("5999999")
         assert !std.sys.Fs.exists(".tmp")?
+        let other = duckdb.tests.memory()?
+        defer other.close()
+        let directory = "select current_setting('temp_directory')"
+        assert db.read(directory, [], 1)?.rows != other.read(directory, [], 1)?.rows
     }
 }
 

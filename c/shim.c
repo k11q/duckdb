@@ -140,7 +140,7 @@ int32_t blood_duckdb_is_loaded(void) {
     return loaded;
 }
 
-enum { INVALID = 2001, METADATA_DEFERRED = 2005, IN_USE = 3001, OUT_OF_MEMORY = 3002, INTERRUPTED = 8003 };  // DuckDB's codes
+enum { INVALID = 2001, IN_USE = 3001, OUT_OF_MEMORY = 3002, INTERRUPTED = 8003 };  // DuckDB's codes
 enum { VARCHAR = 25, BLOB = 26 };  // DuckDB's types
 
 struct blood_duckdb_stmt;
@@ -396,17 +396,12 @@ static void end(struct blood_duckdb_stmt *s, int state) {
     s->state = state;
 }
 
-// Finds out what the statement gives. Some only know once they run, so this can leave it open.
+// Finds out what the statement gives. Call it after the first piece of work, as some do not know before.
 static bool describe(struct blood_duckdb_stmt *s) {
     struct blood_duckdb *db = s->db;
     handle err = NULL;
     int gives = 0;
-    int code = duck.result_get_result_type(s->result, &gives, &err);
-    if (code == METADATA_DEFERRED) {
-        duck.error_info_destroy(&err);
-        return true;
-    }
-    if (failed(db, code, &err)) return false;
+    if (failed(db, duck.result_get_result_type(s->result, &gives, &err), &err)) return false;
     if (failed(db, duck.result_get_statement_type(s->result, &s->type, &err), &err)) return false;
     s->gives = gives;
     if (gives != ROWS) return true;
