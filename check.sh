@@ -26,6 +26,14 @@ mkdir -p "$DUCKDB_STUBS"
 cc -dynamiclib -DVERSION='"v1.4.0"' -o "$DUCKDB_STUBS/old.dylib" testdata/stub.c
 cc -dynamiclib -DVERSION='"v2.0.9"' -o "$DUCKDB_STUBS/empty.dylib" testdata/stub.c
 
+# A file that another program holds.
+export DUCKDB_HELD="$PWD/.duckdb/held.db"
+cc -o .duckdb/hold testdata/hold.c
+mkfifo .duckdb/ready 2>/dev/null || true
+.duckdb/hold "$DUCKDB_HELD" > .duckdb/ready &
+trap 'kill $!' EXIT
+read -r _ < .duckdb/ready
+
 blood check
 blood lint
 blood test "$@"

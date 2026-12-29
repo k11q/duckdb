@@ -1,0 +1,244 @@
+/// Every type as text.
+namespace duckdb.value_tests
+
+/// The columns of the first row, with NULL as `.Null`.
+priv fn row(db: duckdb.Db, sql: str) -> Vec<duckdb.Value> needs { duckdb.Sys } fails { duckdb.Error } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    if !stmt.step()? { return [] }
+    [stmt.value(col) for col in 0..stmt.columns().len().to_i32()]
+}
+
+/// The same for values that are all text.
+fn texts(db: duckdb.Db, sql: str) -> Vec<str> needs { duckdb.Sys } fails { duckdb.Error } {
+    [match v { .Null => "(null)", .Text(t) => t.clone(), .Blob(b) => "(${b.len()} bytes)" } for v in row(db, sql)?]
+}
+
+test "numbers keep all their digits" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        assert texts(db, "select (-128)::tinyint, 255::utinyint, 65535::usmallint, 4294967295::uinteger, (-9223372036854775808)::bigint, 18446744073709551615::ubigint")?
+            == ["-128", "255", "65535", "4294967295", "-9223372036854775808", "18446744073709551615"]
+        assert texts(db, "select (-170141183460469231731687303715884105728)::hugeint, 340282366920938463463374607431768211455::uhugeint, 123456789012345678901234567890123456789012345678901234567890::bignum")?
+            == ["-170141183460469231731687303715884105728", "340282366920938463463374607431768211455", "123456789012345678901234567890123456789012345678901234567890"]
+        assert texts(db, "select 1.10::decimal(4,2), -0.00001::decimal(9,5), 99999999999999999999999999999999999.999::decimal(38,3), 0::decimal(18,0)")?
+            == ["1.10", "-0.00001", "99999999999999999999999999999999999.999", "0"]
+        assert texts(db, "select 0.1::float, 16777216::float, 0.1::double + 0.2::double, 1e300::double, 5e-324::double, -0.0::double, 'nan'::double, '-inf'::float")?
+            == ["0.1", "16777216.0", "0.30000000000000004", "1e+300", "5e-324", "-0.0", "nan", "-inf"]
+        assert texts(db, "select true, false")? == ["true", "false"]
+    }
+}
+
+test "floats read back the same" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        for (name, spread) in [("float", 60i64), ("double", 500)] {
+            let stmt = db.prepare("select d from (select (random() * pow(10, (random() * ${spread})::int - ${spread / 2}))::${name} as d from range(3000))")?
+            defer stmt.finalize()
+            let all: Vec<str> = []
+            while stmt.step()? { if stmt.value(0) is .Text(text) { all.push(text) } }
+            assert all.len() == 3000
+            // What was read, compared by the cast that wrote it, is only right if nothing was cut on the way here.
+            let list = std.text.join(["'${text}'" for text in all], ", ")
+            assert texts(db, "select count(*) from (select unnest([${list}]) as t) where t::${name}::varchar <> t")? == ["0"]
+        }
+        assert std.num.parse_f64("0.30000000000000004")? == 0.1 + 0.2
+    }
+}
+
+test "dates and times keep their precision, infinity and zone" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory_with([("TimeZone", "Asia/Kolkata")])?
+        defer db.close()
+        assert texts(db, "select date '2024-02-29', date 'infinity', date '-infinity', date '0044-03-15 (BC)', date '5877642-06-25 (BC)'")?
+            == ["2024-02-29", "infinity", "-infinity", "0044-03-15 (BC)", "5877642-06-25 (BC)"]
+        assert texts(db, "select '2020-01-01 00:00:01'::timestamp_s, '2020-01-01 00:00:01.5'::timestamp_ms, '2020-01-01 00:00:00.000001'::timestamp, '2020-01-01 00:00:00.123456789'::timestamp_ns, '294247-01-10 04:00:54.775806'::timestamp, '-infinity'::timestamp, 'infinity'::timestamp_ns")?
+            == ["2020-01-01 00:00:01", "2020-01-01 00:00:01.5", "2020-01-01 00:00:00.000001", "2020-01-01 00:00:00.123456789", "294247-01-10 04:00:54.775806", "-infinity", "infinity"]
+        assert texts(db, "select '2020-01-01 00:00:00.25+00'::timestamptz, 'infinity'::timestamptz")? == ["2020-01-01 05:30:00.25+05:30", "infinity"]
+        assert texts(db, "select '12:34:56.123456'::time, '24:00:00'::time, '12:34:56.123456789'::time_ns, '12:34:56.123456+15:59:59'::timetz")?
+            == ["12:34:56.123456", "24:00:00", "12:34:56.123456789", "12:34:56.123456+15:59:59"]
+        assert texts(db, "select interval '-1 year 2 months -3 days 04:05:06.000007', interval '0 seconds', to_microseconds(-1)")?
+            == ["-10 months -3 days 04:05:06.000007", "00:00:00", "-00:00:00.000001"]
+    }
+}
+
+test "the time zone can be another for each database" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory_with([("TimeZone", "UTC")])?
+        defer db.close()
+        assert texts(db, "select '2020-01-01 00:00:00+05:30'::timestamptz")? == ["2019-12-31 18:30:00+00"]
+    }
+}
+
+test "text is whole, and is not null when it is empty or says so" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        assert row(db, "select '', null, 'NULL', null::int, 'héllo 日本 𝄞', 'a' || chr(0) || 'b', '123456789012', '1234567890123'")?
+            == [.Text(""), .Null, .Text("NULL"), .Null, .Text("héllo 日本 𝄞"), .Text("a\u{0}b"), .Text("123456789012"), .Text("1234567890123")]
+        assert texts(db, "select '00000000-0000-0000-0000-0000000000ff'::uuid, '0101010'::bit, 'sad'::enum('ok', 'sad'), '{\"a\": [1.10, null]}'::json")?
+            == ["00000000-0000-0000-0000-0000000000ff", "0101010", "sad", "{\"a\": [1.10, null]}"]
+        let long = row(db, "select repeat('0123456789', 3000000)")?
+        assert long.len() == 1
+        assert long[0] == .Text("0123456789".repeat(3000000))
+    }
+}
+
+test "blobs are bytes" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        assert row(db, "select '\\x00\\xFFa'::blob, ''::blob, null::blob, unhex('000102030405060708090a0b0c0d0e0f')")?
+            == [.Blob([0u8, 255u8, 97u8]), .Blob([]), .Null, .Blob([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])]
+    }
+}
+
+test "nested values are written so that DuckDB can read them back" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        assert texts(db, "select [1, null, 3], [1, 2]::int[2], []::int[], [[1], null], {'a b': 1, 'c': 'x, y'}, map {'k, 1': [1, 2], 'z': null}, row(1, 'a')")?
+            == ["[1, NULL, 3]", "[1, 2]", "[]", "[[1], NULL]", "{'a b': 1, 'c': 'x, y'}", "{'k, 1'=[1, 2], z=NULL}", "(1, a)"]
+        assert texts(db, "select ['a, b', null, 'NULL', '', 'it''s'], union_value(num := 2), 42::variant, ['\\x00'::blob]")?
+            == ["['a, b', NULL, 'NULL', '', 'it\\'s']", "2", "42", "['\\\\x00']"]
+        for (value, of) in [
+            ("['a, b', null, 'NULL', '', ' x ', 'q''uo\"te', 'back\\slash', '[1]', '{a}', e'new\\nline', 'null', ',', '\\']", "varchar[]"),
+            ("{'a b': 'x, y: }', 'c': ['=', 'a=b', null, '}']}", "struct(\"a b\" varchar, c varchar[])"),
+            ("map {'a=b': 'c, d}', 'e': null, '': 'NULL'}", "map(varchar, varchar)"),
+            ("['\\x00,\\xFF'::blob]", "blob[]"),
+            ("[0.1::double + 0.2::double, 'nan', null]", "double[]"),
+        ] {
+            let written = texts(db, "select ${value}")?[0].clone()
+            assert texts(db, "select '${written.replace("'", "''")}'::${of} is not distinct from ${value}")? == ["true"]
+        }
+    }
+}
+
+test "columns have names, types and kinds, even with no rows" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        let stmt = db.prepare("select 1 as id, 1.5::decimal(9,2) as \"naïve name\", 'a' as id, true as b, date '2020-01-01' as d, '{}'::json as j, ''::blob as x, [1] as l, {'a': 1} as s, 'a'::enum('a', 'b') as e, '1'::bit as bits, null as n where false")?
+        defer stmt.finalize()
+        assert stmt.columns().is_empty()
+        assert !stmt.step()?
+        let columns = stmt.columns()
+        assert [c.name.clone() for c in columns] == ["id", "naïve name", "id", "b", "d", "j", "x", "l", "s", "e", "bits", "n"]
+        assert [c.of.clone() for c in columns] == ["INTEGER", "DECIMAL(9,2)", "VARCHAR", "BOOLEAN", "DATE", "JSON", "BLOB", "INTEGER[]", "STRUCT(a INTEGER)", "ENUM('a', 'b')", "BIT", "\"NULL\""]
+        let kinds: Vec<duckdb.Kind> = [.Number, .Number, .Text, .Bool, .Time, .Json, .Blob, .Nested, .Nested, .Text, .Other, .Other]
+        assert [c.kind for c in columns] == kinds
+    }
+}
+
+test "every type of time and number is of its kind" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        for (types, kind) in [
+            ("tinyint smallint integer bigint hugeint utinyint usmallint uinteger ubigint uhugeint float double decimal bignum", duckdb.Kind.Number),
+            ("date time time_ns timetz timestamp timestamp_s timestamp_ms timestamp_ns timestamptz interval", duckdb.Kind.Time),
+            ("varchar uuid", duckdb.Kind.Text), ("int[] int[3] map(int,int) struct(a_int) union(a_int) variant", duckdb.Kind.Nested),
+        ] {
+            for name in types.split(" ") {
+                let stmt = db.prepare("select null::${name.replace("_int)", " int)")}")?
+                defer stmt.finalize()
+                assert stmt.step()?
+                assert stmt.columns()[0].kind == kind
+                assert stmt.value(0) == .Null
+            }
+        }
+    }
+}
+
+test "rows arrive in order over many chunks, and then stop" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        let stmt = db.prepare("select r, if(r % 3 = 0, null, r) from range(10000) x(r)")?
+        defer stmt.finalize()
+        let next: u64 = 0
+        while stmt.step()? {
+            assert stmt.value(0) == .Text("${next}")
+            assert stmt.value(1) == (if next % 3 == 0 { .Null } else { .Text("${next}") })
+            next += 1
+        }
+        assert next == 10000
+        assert !stmt.step()?
+        assert stmt.value(0) == .Null
+        // A constant is stored once for all rows.
+        let same = db.prepare("select 'the same for every row', null, 7 from range(3000)")?
+        defer same.finalize()
+        let count: u64 = 0
+        while same.step()? { count += 1; assert same.value(0) == .Text("the same for every row"); assert same.value(1) == .Null; assert same.value(2) == .Text("7") }
+        assert count == 3000
+    }
+}
+
+test "values outside of a row are null" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        let stmt = db.prepare("select 1")?
+        defer stmt.finalize()
+        assert stmt.value(0) == .Null
+        assert stmt.step()?
+        assert stmt.value(0) == .Text("1")
+        assert stmt.value(-1) == .Null
+        assert stmt.value(1) == .Null
+        assert stmt.size(1) == 0
+    }
+}
+
+test "a preview is cut to whole characters" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        let stmt = db.prepare("select 'aéé', 'short', null, 42, '\\x01\\x02'::blob, 'a日b', 'a𝄞b'")?
+        defer stmt.finalize()
+        assert stmt.step()?
+        assert stmt.preview(0, 4) == "aé"
+        assert stmt.preview(0, 5) == "aéé"
+        assert stmt.preview(1, 100) == "short"
+        assert stmt.preview(2, 100) == ""
+        assert stmt.preview(3, 100) == "42"
+        assert stmt.preview(3, 0) == ""
+        assert [stmt.preview(5, max) for max in [2u64, 3, 4, 5]] == ["a", "a", "a日", "a日b"]
+        assert [stmt.preview(6, max) for max in [2u64, 3, 4, 5]] == ["a", "a", "a", "a𝄞"]
+        assert stmt.size(4) == 2
+        assert stmt.size(6) == 6
+        assert stmt.is_null(2)
+        assert !stmt.is_null(0)
+    }
+}
+
+test "statements that expand into several have columns too" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        db.run("create table t as select 'a' as k, 1 as v union all select 'b', 2")?
+        let stmt = db.prepare("pivot t on k using sum(v)")?
+        defer stmt.finalize()
+        assert stmt.step()?
+        assert [c.name.clone() for c in stmt.columns()] == ["a", "b"]
+        assert stmt.value(1) == .Text("2")
+    }
+}
+
+test "statements without rows have no columns" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = duckdb.tests.memory()?
+        defer db.close()
+        for sql in ["create table t(a int)", "insert into t values (1)", "begin", "commit", "use memory.main", "checkpoint"] {
+            let stmt = db.prepare(sql)?
+            defer stmt.finalize()
+            assert !stmt.step()?
+            assert stmt.columns().is_empty() || sql == "checkpoint"
+        }
+        let stmt = db.prepare("insert into t values (2) returning a")?
+        defer stmt.finalize()
+        assert stmt.step()?
+        assert stmt.value(0) == .Text("2")
+    }
+}

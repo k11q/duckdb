@@ -1,0 +1,125 @@
+/// Tests with files on disk.
+namespace duckdb.file_tests
+
+/// Makes a file with a table `t` that holds 1.
+priv fn make(path: str) needs { duckdb.Sys, std.r#test.Asserts, std.sys.Env } fails { duckdb.Error } {
+    let db = open(path, .Create)?
+    defer db.close()
+    db.run("create table t as select 1 as a")?
+}
+
+priv fn open(path: str, mode: duckdb.Mode) -> duckdb.Db needs { duckdb.Sys, std.r#test.Asserts, std.sys.Env } fails { duckdb.Error } {
+    duckdb.load(duckdb.tests.from_env("DUCKDB_LIBRARY"))?
+    duckdb.Db.open(path, mode, [])?
+}
+
+/// What goes wrong when `path` is opened.
+priv fn problem(path: str, mode: duckdb.Mode) -> duckdb.Error needs { duckdb.Sys, std.r#test.Asserts, std.sys.Env } {
+    match try duckdb.tests.open_and_close(path, mode, []) { .Ok(_) => duckdb.Error { kind: .Other, code: 0, message: "no error" }, .Err(e) => e }
+}
+
+test "what is saved is there the next time" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // Characters that mean something in addresses must not here.
+        let path = dir.join("md:é 'a'.b;c.db")?
+        make(path)?
+        let db = open(path, .ReadWrite)?
+        defer db.close()
+        db.run("insert into t values (2)")?
+        db.run("checkpoint")?
+        db.run("select case when count(*) = 2 then 'two' else error('not two') end from t")?
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "a missing file is an error and is not created" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("missing.db")?
+        for mode in [duckdb.Mode.ReadOnly, .ReadWrite] { assert problem(path, mode) == duckdb.Error { kind: .Other, code: 1001, message: "there is no file at ${path}" } }
+        assert !std.sys.Fs.exists(path)?
+        assert problem(dir.join("no/folder.db")?, .Create).code == 1004
+    }
+}
+
+test "only absolute paths are opened" {
+    provide { std.sys.Host, duckdb.Sys } {
+        for path in ["", "a.db", "md:", "s3://a/b.db", ":memory:x"] { assert problem(path, .Create).message == "the path must be absolute: ${path}" }
+        assert problem("/tmp/a\u{0}b", .Create).message == "the path contains a zero byte"
+    }
+}
+
+test "read-only databases refuse changes" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("data.db")?
+        make(path)?
+        let db = open(path, .ReadOnly)?
+        defer db.close()
+        for sql in ["insert into t values (2)", "drop table t", "create table u(a int)"] { assert duckdb.tests.error_of(db, sql).message.contains("read-only") }
+        db.run("select * from t")?
+    }
+}
+
+test "a file that another program holds is an error of its own, which names the program" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let path = duckdb.tests.from_env("DUCKDB_HELD")
+        for mode in [duckdb.Mode.ReadOnly, .ReadWrite, .Create] {
+            let e = problem(path, mode)
+            assert e.kind == .Locked
+            assert e.message.contains("Conflicting lock is held in")
+            assert e.message.contains("hold (PID ")
+        }
+    }
+}
+
+test "a file that is already open here is an error, until it is closed" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("data.db")?
+        let db = open(path, .Create)?
+        let twice = problem(path, .ReadOnly)
+        db.close()
+        assert twice.kind == .Locked
+        assert twice.message.contains("already attached")
+        assert problem(path, .ReadOnly).message == "no error"
+    }
+}
+
+test "files that are not databases, or damaged ones, are errors" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("notes.txt")?
+        std.sys.Fs.write_atomic(path, "this is certainly not a database, just a long line of ordinary text")?
+        assert problem(path, .ReadWrite).message.contains("not a valid DuckDB database file")
+        // DuckDB would fetch an extension for this one.
+        std.sys.Fs.write_atomic(path, "SQLite format 3\u{0} and so on, for at least as many bytes as a header has")?
+        assert problem(path, .ReadOnly).code != 0
+        assert problem(dir.path(), .ReadOnly).code != 0
+
+        let path = dir.join("data.db")?
+        make(path)?
+        let bytes = std.sys.Fs.read(path)?
+        for start in [0u64, 8, 4096, 8192, 12288] {
+            let broken = bytes.clone()
+            for i in start..std.num.min(start + 4096, broken.len()) { broken[i] = 0xA5u8 }
+            std.sys.Fs.write_atomic(path, broken)?
+            // Either opening or reading fails, or DuckDB had another copy. It must not end the process.
+            let _ = (try read_all(path)) is .Ok(_)
+        }
+        std.sys.Fs.write_atomic(path, bytes[0..bytes.len() / 2])?
+        assert (try read_all(path)) is .Err(_)
+    }
+}
+
+priv fn read_all(path: str) needs { duckdb.Sys, std.r#test.Asserts, std.sys.Env } fails { duckdb.Error } {
+    let db = open(path, .ReadOnly)?
+    defer db.close()
+    db.run("select * from t")?
+}

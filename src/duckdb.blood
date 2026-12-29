@@ -5,6 +5,8 @@ namespace duckdb
 const INVALID: i32 = 2001
 const IN_USE: i32 = 3001
 const INTERRUPTED: i32 = 8003
+/// DuckDB's number for this type.
+const BLOB: i32 = 26
 
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
@@ -42,6 +44,21 @@ priv fn with_zero(text: str) -> Vec<u8> {
     let bytes = std.bytes.of_str(text)
     bytes.push(0u8)
     bytes
+}
+
+/// What the values of a column are, roughly. `Time` is anything with dates or times, also intervals.
+/// `Nested` is a list, array, struct, map, union or variant.
+@derive(Copy, Eq, Show) pub enum Kind { Bool, Number, Text, Json, Blob, Time, Nested, Other }
+
+/// `of` is the type as DuckDB writes it, such as `DECIMAL(9,2)`.
+@derive(Eq, Show) pub struct Column { pub name: str, pub of: str, pub kind: Kind }
+
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    /// Every type but blobs, written by DuckDB in a way that it can read back.
+    Text(str)
+    Blob(Vec<u8>)
 }
 
 /// `Create` also allows changes, and makes the file if it is missing.
@@ -139,6 +156,64 @@ pub fn Stmt.finalize(move s: Stmt) needs { Sys } {
 /// Moves to the next row. `false` means there are no more.
 pub fn Stmt.step(s: Stmt) -> bool needs { Sys } fails { Error } {
     match Sys.step(s.raw) { 1 => true, 0 => false, _ => fail s.db.error() }
+}
+
+/// Known from the first `step` on. Empty for a statement that gives no rows.
+pub fn Stmt.columns(s: Stmt) -> Vec<Column> needs { Sys } {
+    [s.column(col) for col in 0..Sys.column_count(s.raw)]
+}
+
+priv fn Stmt.column(s: Stmt, col: i32) -> Column needs { Sys } {
+    let name = read_text({ (mut out: [u8]) -> u64 => Sys.column_name(s.raw, col, mut out).to_u64() })
+    let of = read_text({ (mut out: [u8]) -> u64 => Sys.column_type_name(s.raw, col, mut out).to_u64() })
+    // `DUCKDB_V2_LOGICAL_TYPE_ID` in DuckDB's C API.
+    let kind: Kind = match Sys.column_type(s.raw, col) {
+        10 => .Bool
+        11 | 12 | 13 | 14 | 21 | 22 | 23 | 28 | 29 | 30 | 31 | 39 | 49 | 50 => .Number
+        15 | 16 | 17 | 18 | 19 | 20 | 27 | 32 | 33 | 34 | 35 => .Time
+        25 => if of == "JSON" { .Json } else { .Text }
+        54 | 104 => .Text
+        26 => .Blob
+        100 | 101 | 102 | 107 | 108 | 109 | 110 => .Nested
+        _ => .Other
+    }
+    Column { name, of, kind }
+}
+
+/// Columns count from 0.
+pub fn Stmt.is_null(s: Stmt, col: i32) -> bool needs { Sys } { Sys.is_null(s.raw, col) != 0 }
+
+/// The bytes in a value.
+pub fn Stmt.size(s: Stmt, col: i32) -> u64 needs { Sys } {
+    let none: [u8; 0] = []
+    Sys.value(s.raw, col, mut none).to_u64()
+}
+
+pub fn Stmt.value(s: Stmt, col: i32) -> Value needs { Sys } {
+    if s.is_null(col) { return .Null }
+    let bytes = read_bytes({ (mut out: [u8]) -> u64 => Sys.value(s.raw, col, mut out).to_u64() })
+    if Sys.column_type(s.raw, col) == BLOB { .Blob(bytes) } else { .Text(std.text.from_utf8_lossy(bytes)) }
+}
+
+/// The value as text, cut to at most `max` bytes without splitting a character.
+pub fn Stmt.preview(s: Stmt, col: i32, max: u64) -> str needs { Sys } {
+    let buf = Vec.filled(std.num.min(max, s.size(col)), 0u8)
+    let size = Sys.value(s.raw, col, mut buf).to_u64()
+    let end = buf.len()
+    // Text goes on past the cut, so a last character missing its final bytes was split by it.
+    if size > max { end = whole_chars(buf[0..end]) }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+/// The length of `text` without a character that is cut short at its end.
+priv fn whole_chars(text: [u8]) -> u64 {
+    let start = text.len()
+    // Continuation bytes are 10xxxxxx, and a character has at most three.
+    while start > 0 && text.len() - start < 3 && text[start - 1] & 0xC0 == 0x80 { start -= 1 }
+    if start == 0 { return text.len() }
+    let lead = text[start - 1]
+    let need: u64 = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 }
+    if text.len() - start + 1 < need { start - 1 } else { text.len() }
 }
 
 /// `name` as an SQL identifier.
