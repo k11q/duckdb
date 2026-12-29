@@ -81,6 +81,9 @@ test "statements cannot leave the database unless asked for" {
         for sql in ["set enable_external_access = true", "set lock_configuration = false", "reset lock_configuration", "set autoload_known_extensions = true", "set threads = 2", "pragma enable_external_access = true"] {
             assert error_of(db, sql).code != 0
         }
+        for name in ["enable_external_access", "autoinstall_known_extensions", "autoload_known_extensions"] {
+            assert db.read("select current_setting('${name}')", [], 1)?.rows == [[.Text("false")]]
+        }
         // These are not settings of that kind.
         db.run("create schema s")?
         db.run("use s")?

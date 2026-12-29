@@ -199,7 +199,10 @@ static void open_database(struct blood_duckdb *db, const char *path, bool read_o
     if (failed(db, duck.instance_create_with_options(environment, names, values, 4, &db->instance, &err), &err)) return;
     if (failed(db, duck.attach_options_create(db->instance, &options, &err), &err)) return;
     const text key = text_of("READ_ONLY"), yes = text_of("true"), at = text_of(path);
-    if ((read_only && failed(db, duck.attach_options_set(options, &key, &yes, &err), &err))
+    // Otherwise DuckDB looks into the file, and loads an installed extension for one of SQLite.
+    const text type = text_of("TYPE"), own = text_of("duckdb");
+    if (failed(db, duck.attach_options_set(options, &type, &own, &err), &err)
+        || (read_only && failed(db, duck.attach_options_set(options, &key, &yes, &err), &err))
         || failed(db, duck.instance_attach(db->instance, NULL, &at, options, true, &err), &err)) {
         // DuckDB has no code of its own for a file that another program holds.
         if (db->message != NULL && memmem(db->message, db->message_len, "Could not set lock on file", 26) != NULL) db->code = IN_USE;

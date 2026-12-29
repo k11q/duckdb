@@ -98,9 +98,9 @@ test "files that are not databases, or damaged ones, are errors" {
         let path = dir.join("notes.txt")?
         std.sys.Fs.write_atomic(path, "this is certainly not a database, just a long line of ordinary text")?
         assert problem(path, .ReadWrite).message.contains("not a valid DuckDB database file")
-        // DuckDB would fetch an extension for this one.
+        // DuckDB would load an extension for this one, if it is installed.
         std.sys.Fs.write_atomic(path, "SQLite format 3\u{0} and so on, for at least as many bytes as a header has")?
-        assert problem(path, .ReadOnly).code != 0
+        assert problem(path, .ReadOnly).message.contains("not a valid DuckDB database file")
         assert problem(dir.path(), .ReadOnly).code != 0
 
         let path = dir.join("data.db")?
