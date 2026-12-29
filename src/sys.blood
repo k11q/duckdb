@@ -1,0 +1,20 @@
+namespace duckdb
+
+/// The C functions in `c/shim.c`. Provide it once in `main` or a test.
+/// Shareable because a database and its statements stay with one task at a time, and `load` and
+/// stoppers have locks.
+pub shareable extern service Sys {
+    priv fn load(@ptr path: [u8], mut out: [u8]) -> std.ffi.CSize = "blood_duckdb_load"
+    priv fn is_loaded() -> i32 = "blood_duckdb_is_loaded"
+    priv fn exists(@ptr path: [u8]) -> i32 = "blood_duckdb_exists"
+    priv fn open(@ptr path: [u8], read_only: i32) -> Option<std.ffi.MutPtr<u8>> = "blood_duckdb_open"
+    priv fn close(db: std.ffi.MutPtr<u8>) = "blood_duckdb_close"
+    priv fn errcode(db: std.ffi.MutPtr<u8>) -> i32 = "blood_duckdb_errcode"
+    priv fn errmsg(db: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "blood_duckdb_errmsg"
+    priv fn set(db: std.ffi.MutPtr<u8>, name: [u8], value: [u8]) -> i32 = "blood_duckdb_set"
+    priv fn parse(db: std.ffi.MutPtr<u8>, @ptr sql: [u8]) -> Option<std.ffi.MutPtr<u8>> = "blood_duckdb_parse"
+    priv fn parsed(all: std.ffi.MutPtr<u8>) = "blood_duckdb_parsed"
+    priv fn next(db: std.ffi.MutPtr<u8>, all: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "blood_duckdb_next"
+    priv fn step(stmt: std.ffi.MutPtr<u8>) -> i32 = "blood_duckdb_step"
+    priv fn finalize(stmt: std.ffi.MutPtr<u8>) = "blood_duckdb_finalize"
+}

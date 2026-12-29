@@ -1,0 +1,35 @@
+/// The library is loaded once for the whole process, so all of this is one test.
+namespace duckdb.load_tests
+
+priv fn problem(path: str) -> str needs { duckdb.Sys } {
+    match try duckdb.load(path) {
+        .Ok(_) => "loaded"
+        .Err(e) => { assert e.kind == .Library; e.message.clone() }
+    }
+}
+
+test "only the right library is loaded, and the wrong ones are explained" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let library = duckdb.tests.from_env("DUCKDB_LIBRARY")
+        let stubs = duckdb.tests.from_env("DUCKDB_STUBS")
+        assert problem("libduckdb.dylib") == "the path of the DuckDB library must be absolute: libduckdb.dylib"
+        assert problem("") == "the path of the DuckDB library must be absolute: "
+        assert problem("/a\u{0}b") == "the path of the DuckDB library contains a zero byte"
+        assert problem("/nowhere/libduckdb.dylib") == "there is no DuckDB library at /nowhere/libduckdb.dylib"
+        assert problem("/etc") == "there is no DuckDB library at /etc"
+        assert problem("/etc/hosts").starts_with("the DuckDB library cannot be loaded: ")
+        assert problem("${stubs}/old.dylib") == "DuckDB v1.4.0 does not work here, only versions 2.0.x"
+        assert problem("${stubs}/empty.dylib").starts_with("this DuckDB library has no function duckdb_v2_")
+        assert (try open_and_close()) == .Err(duckdb.Error { kind: .Library, code: 0, message: "the DuckDB library is not loaded" })
+        assert problem(library) == "loaded"
+        assert problem(library) == "loaded"
+        // One that works stays, whatever comes later.
+        assert problem("/nowhere/libduckdb.dylib") == "loaded"
+        assert (try open_and_close()) is .Ok(_)
+    }
+}
+
+priv fn open_and_close() needs { duckdb.Sys } fails { duckdb.Error } {
+    let db = duckdb.Db.open(":memory:", .Create, [])?
+    db.close()
+}

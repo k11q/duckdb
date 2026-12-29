@@ -1,0 +1,116 @@
+/// Tests with the real library. `check.sh` says where it is; without it these are skipped.
+namespace duckdb.tests
+
+fn from_env(name: str) -> str needs { std.r#test.Asserts, std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(path) { return path }
+    std.r#test.skip("${name} is not set")
+    ""
+}
+
+/// An empty database in memory, with the settings that are the default.
+fn memory() -> duckdb.Db needs { duckdb.Sys, std.r#test.Asserts, std.sys.Env } fails { duckdb.Error } { memory_with([])? }
+
+fn memory_with(settings: [(str, str)]) -> duckdb.Db needs { duckdb.Sys, std.r#test.Asserts, std.sys.Env } fails { duckdb.Error } {
+    duckdb.load(from_env("DUCKDB_LIBRARY"))?
+    duckdb.Db.open(":memory:", .Create, settings)?
+}
+
+fn error_of(db: duckdb.Db, sql: str) -> duckdb.Error needs { duckdb.Sys } {
+    match try db.run(sql) { .Ok(_) => duckdb.Error { kind: .Other, code: 0, message: "no error" }, .Err(e) => e }
+}
+
+test "mistakes are explained, with their place in the SQL" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = memory()?
+        defer db.close()
+        assert error_of(db, "selec 1") == duckdb.Error { kind: .Other, code: 5001, message: "syntax error at or near \"selec\"", position: .Some(0) }
+        let missing = error_of(db, "select * from nothing_here")
+        assert missing.code == 6001
+        assert missing.message.starts_with("Table with name nothing_here does not exist!")
+        assert missing.position == .Some(14)
+        // Bytes, not characters: é has two.
+        assert error_of(db, "/* é */ select nope").position == .Some(16)
+        assert error_of(db, "select error('it says \"no\"')") == duckdb.Error { kind: .Other, code: 2001, message: "it says \"no\"" }
+        assert error_of(db, "select 'a'::int").position == .Some(10)
+        assert error_of(db, "") == duckdb.Error { kind: .Other, code: 2001, message: "there is no SQL statement to run" }
+        assert error_of(db, "-- only a comment").message == "there is no SQL statement to run"
+        assert error_of(db, "select 1; select 2").message == "there is more than one SQL statement"
+        assert error_of(db, "select 1; selec 2").code == 5001
+        assert error_of(db, "select 1\u{0}; drop table t").message == "the SQL contains a zero byte"
+        db.run("select 1;")?
+    }
+}
+
+test "a failure while running leaves the database usable" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = memory()?
+        defer db.close()
+        db.run("create table t(a int unique)")?
+        db.run("insert into t values (1)")?
+        assert error_of(db, "insert into t values (1)") == duckdb.Error { kind: .Other, code: 6003, message: "Duplicate key \"a: 1\" violates unique constraint." }
+        db.run("insert into t values (2)")?
+    }
+}
+
+test "a syntax error does not end the transaction, but others do" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = memory()?
+        defer db.close()
+        db.run("begin")?
+        assert error_of(db, "selec 1").code == 5001
+        db.run("select 1")?
+        assert error_of(db, "select nope").code == 5003
+        assert error_of(db, "select 1").code == 6002
+        db.run("rollback")?
+        db.run("select 1")?
+    }
+}
+
+test "statements cannot leave the database unless asked for" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let csv = dir.join("a.csv")?
+        std.sys.Fs.write_atomic(csv, "a\n1\n")?
+        let db = memory()?
+        defer db.close()
+        for sql in ["select * from read_csv('${csv}')", "select * from '${csv}'", "copy (select 1) to '${csv}'", "attach '${csv}.db'", "export database '${csv}.dir'", "install httpfs", "load httpfs", "load '${csv}'"] {
+            let e = error_of(db, sql)
+            assert e.code == 7003 || e.code == 6001
+        }
+        for sql in ["set enable_external_access = true", "set lock_configuration = false", "reset lock_configuration", "set autoload_known_extensions = true", "set threads = 2", "pragma enable_external_access = true"] {
+            assert error_of(db, sql).code != 0
+        }
+        // These are not settings of that kind.
+        db.run("create schema s")?
+        db.run("use s")?
+        db.run("set variable x = 1")?
+        let open = memory_with([("ENABLE_external_access", "true"), ("lock_configuration", "false")])?
+        defer open.close()
+        open.run("select * from read_csv('${csv}')")?
+        open.run("set threads = 2")?
+    }
+}
+
+test "a setting that does not exist is an error" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let .Err(e) = (try open_and_close(":memory:", .Create, [("no_such_setting", "1")])) else { assert false; return }
+        assert e.message.contains("no_such_setting")
+    }
+}
+
+fn open_and_close(path: str, mode: duckdb.Mode, settings: [(str, str)]) needs { duckdb.Sys, std.r#test.Asserts, std.sys.Env } fails { duckdb.Error } {
+    duckdb.load(from_env("DUCKDB_LIBRARY"))?
+    let db = duckdb.Db.open(path, mode, settings)?
+    db.close()
+}
+
+test "names with quotes are quoted safely" {
+    provide { std.sys.Host, duckdb.Sys } {
+        let db = memory()?
+        defer db.close()
+        let name = duckdb.quote_name("odd \"name\"; drop table x --")
+        db.run("create table ${name}(a int)")?
+        db.run("select a from ${name}")?
+    }
+}

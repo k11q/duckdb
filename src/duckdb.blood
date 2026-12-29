@@ -1,0 +1,156 @@
+/// Opens DuckDB databases, runs statements and reads their rows as text.
+namespace duckdb
+
+/// DuckDB's code for input that makes no sense.
+const INVALID: i32 = 2001
+const IN_USE: i32 = 3001
+const INTERRUPTED: i32 = 8003
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// DuckDB's library is missing, or not the right one.
+    Library
+    /// The file is open in another program, which the message names, or already open in this one.
+    Locked
+    /// The statement was stopped by a `Stopper` or by `Db.set_time_limit`.
+    Stopped
+    /// Anything else; `Error.code` says more.
+    Other
+}
+
+/// `code` is `DUCKDB_V2_ERROR` in DuckDB's C API, or 0. `position` is the byte in the SQL that the
+/// message is about, if DuckDB knows it.
+@derive(Eq, Show) pub struct Error { pub kind: ErrorKind, pub code: i32, pub message: str, pub position: Option<u64> = .None }
+
+pub fn Error.stopped(e: Error) -> bool { e.kind == .Stopped }
+
+/// Loads DuckDB's library, for the whole process and for good. The path must be absolute. Once this
+/// has worked, later calls do nothing.
+pub fn load(path: str) needs { Sys } fails { Error } {
+    if path.contains("\u{0}") { fail library_error("the path of the DuckDB library contains a zero byte") }
+    if !path.starts_with("/") { fail library_error("the path of the DuckDB library must be absolute: ${path}") }
+    // Only once, because another task may load it between two calls.
+    let out = Vec.filled(4096, 0u8)
+    let size = Sys.load(with_zero(path), mut out).to_u64()
+    if size > 0 { fail library_error(std.text.from_utf8_lossy(out[0..std.num.min(size, out.len())])) }
+}
+
+priv fn library_error(message: str) -> Error { Error { kind: .Library, code: 0, message: message.clone() } }
+
+/// As C wants its text.
+priv fn with_zero(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0u8)
+    bytes
+}
+
+/// `Create` also allows changes, and makes the file if it is missing.
+@derive(Copy, Eq, Show) pub enum Mode { ReadOnly, ReadWrite, Create }
+
+/// Kept from statements, unless the settings given to `Db.open` say otherwise.
+const SAFE: [(str, str); 2] = [("enable_external_access", "false"), ("lock_configuration", "true")]
+
+pub linear struct Db { priv raw: std.ffi.MutPtr<u8> }
+
+/// Opens a file, by its absolute path, or `:memory:`. `settings` are names and values as in DuckDB's
+/// `set`. Unless they say otherwise, statements cannot reach other files or the network, load
+/// extensions or change settings.
+pub fn Db.open(path: str, mode: Mode, settings: [(str, str)]) -> Db needs { Sys } fails { Error } {
+    if Sys.is_loaded() == 0 { fail library_error("the DuckDB library is not loaded") }
+    if path.contains("\u{0}") { fail invalid("the path contains a zero byte") }
+    let in_memory = path == ":memory:"
+    if !in_memory && !path.starts_with("/") { fail invalid("the path must be absolute: ${path}") }
+    let bytes = with_zero(path)
+    if !in_memory && mode != .Create && Sys.exists(bytes) == 0 { fail Error { kind: .Other, code: 1001, message: "there is no file at ${path}" } }
+    let .Some(raw) = Sys.open(bytes, if mode == .ReadOnly { 1 } else { 0 }) else { fail Error { kind: .Other, code: 3002, message: "out of memory" } }
+    let db = Db { raw }
+    errdefer db.close()
+    if Sys.errcode(raw) != 0 { fail db.error() }
+    for (name, value) in settings {
+        // It is on already, and DuckDB refuses to turn it on again.
+        if name.lower() != "enable_external_access" || value.lower() != "true" { db.set(name, value)? }
+    }
+    for (name, value) in SAFE {
+        if ![n.lower() for (n, _) in settings].contains(name) { db.set(name, value)? }
+    }
+    db
+}
+
+pub fn Db.close(move db: Db) needs { Sys } {
+    let Db { raw } = move db
+    Sys.close(raw)
+}
+
+priv fn Db.set(db: Db, name: str, value: str) needs { Sys } fails { Error } { if Sys.set(db.raw, name, value) == 0 { fail db.error() } }
+
+priv fn invalid(message: str) -> Error { Error { kind: .Other, code: INVALID, message: message.clone() } }
+
+/// Prepares the only statement in `sql`. Mistakes in it, other than of syntax, are found by the first
+/// `Stmt.step`.
+pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Sys } fails { Error } {
+    if sql.contains("\u{0}") { fail invalid("the SQL contains a zero byte") }
+    let .Some(all) = Sys.parse(db.raw, with_zero(sql)) else { fail db.error() }
+    defer Sys.parsed(all)
+    let .Some(raw) = db.next(all)? else { fail invalid("there is no SQL statement to run") }
+    let stmt = Stmt { db, raw }
+    errdefer stmt.finalize()
+    if db.next(all)? is .Some(other) {
+        Sys.finalize(other)
+        fail invalid("there is more than one SQL statement")
+    }
+    stmt
+}
+
+priv fn Db.next(db: Db, all: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> needs { Sys } fails { Error } {
+    let found = Sys.next(db.raw, all)
+    if found is .None && Sys.errcode(db.raw) != 0 { fail db.error() }
+    found
+}
+
+/// Runs one statement to the end, ignoring any rows.
+pub fn Db.run(db: Db, sql: str) needs { Sys } fails { Error } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    while stmt.step()? {}
+}
+
+/// What DuckDB writes with its setting `errors_as_json`.
+@derive(std.Json) priv struct Details { priv exception_message: str, priv position: Option<str> = .None }
+
+priv fn Db.error(db: Db) -> Error needs { Sys } {
+    let code = Sys.errcode(db.raw)
+    let text = read_text({ (mut out: [u8]) -> u64 => Sys.errmsg(db.raw, mut out).to_u64() })
+    let kind: ErrorKind = match code { IN_USE => .Locked, INTERRUPTED => .Stopped, _ => .Other }
+    // Not every message is JSON.
+    let details = try { std.json.decode<Details>(text)? } catch { std.json.Bad { .. } => Details { exception_message: text.clone() } }
+    let position: Option<u64> = if details.position is .Some(at) { try { Option.Some(std.num.parse_u64(at)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None } } else { .None }
+    Error { kind, code, message: details.exception_message.clone(), position }
+}
+
+/// A statement. It borrows its database, which cannot be closed first. Only one of a database can be
+/// running at a time.
+pub linear struct Stmt { priv db: view Db, priv raw: std.ffi.MutPtr<u8> }
+
+pub fn Stmt.finalize(move s: Stmt) needs { Sys } {
+    let Stmt { raw, .. } = move s
+    Sys.finalize(raw)
+}
+
+/// Moves to the next row. `false` means there are no more.
+pub fn Stmt.step(s: Stmt) -> bool needs { Sys } fails { Error } {
+    match Sys.step(s.raw) { 1 => true, 0 => false, _ => fail s.db.error() }
+}
+
+/// `name` as an SQL identifier.
+pub fn quote_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+@inline
+priv fn read_text(copy: |mut [u8]| -> u64) -> str { std.text.from_utf8_lossy(read_bytes({ (mut out: [u8]) -> u64 => copy(mut out) })) }
+
+/// Asks for the length, then copies that many bytes.
+priv fn read_bytes(copy: |mut [u8]| -> u64) -> Vec<u8> {
+    let none: [u8; 0] = []
+    let out = Vec.filled(copy(mut none), 0u8)
+    let _ = copy(mut out)
+    out
+}
