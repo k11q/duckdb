@@ -3,6 +3,9 @@
 //
 // Nothing is linked, so what is used of `duckdb_v2.h` is declared here. That API may still change
 // between versions of DuckDB, which is why only 2.0.x is accepted.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // For `asprintf` on Linux.
+#endif
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>

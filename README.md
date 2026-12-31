@@ -13,7 +13,7 @@ calls C.
 
 ```blood
 deps: [
-    Dep { name: "duckdb", source: .Git { url: "https://github.com/k11q/duckdb.git", tag: "v0.1.0" }, allow_ffi: true }
+    Dep { name: "duckdb", source: .Git { url: "https://github.com/k11q/duckdb.git", tag: "v0.1.1" }, allow_ffi: true }
 ]
 ```
 
